@@ -260,12 +260,24 @@ class VoiceService : Service() {
             CommandProcessor.handle(this, text)
             return
         }
-        val wakes = listOf("你好贝贝", "你好北北", "贝贝贝贝", "你好小车", "你好车机")
-        val hit = wakes.firstOrNull { text.contains(it) }
-        if (hit != null) {
-            awakeUntil = SystemClock.elapsedRealtime() + 8000
+        // Vosk 中文小模型对“你好贝贝”识别不稳定，实测谐音有“您好卑微/你好北北”等，
+        // 这里把常见谐音都作为唤醒词；匹配时忽略空格。
+        val wakes = listOf(
+            "你好贝贝", "您好卑微", "你好卑微", "您好贝贝", "你好北北",
+            "您好北北", "贝贝贝贝", "卑微卑微", "你好小车", "你好车机"
+        )
+        val compact = text.replace(" ", "")
+        // 兜底：短句(≤8字)且以“你好/您好/贝贝/卑微/北北/小车”任一开头也视为唤醒，
+        // 覆盖 Vosk 对小模型唤醒词的各种谐音误识别。
+        val wakeHeads = listOf("你好", "您好", "贝贝", "卑微", "北北", "小车", "嗨")
+        val looseHit = compact.length <= 8 && wakeHeads.any { compact.startsWith(it) }
+        val hit = wakes.firstOrNull { compact.contains(it) }
+        if (hit != null || looseHit) {
+            awakeUntil = SystemClock.elapsedRealtime() + 15000
             beep()
-            val rest = text.substringAfter(hit).trim()
+            Log.i(TAG, "WAKE hit='$hit' loose=$looseHit text='$text'")
+            // 有精确命中就去掉唤醒词部分；兜底命中且整句就是唤醒词(无指令)则只唤醒
+            val rest = if (hit != null) compact.substringAfter(hit).trim() else ""
             if (rest.length >= 2) {
                 awakeUntil = 0
                 CommandProcessor.handle(this, rest)
