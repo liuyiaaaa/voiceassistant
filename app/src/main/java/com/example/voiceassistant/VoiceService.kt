@@ -140,13 +140,19 @@ class VoiceService : Service() {
             // 关键：这块 RK3568 车机的 Android audio policy 把 AudioSource.MIC 路由到
             // AUDIO_DEVICE_NONE，AudioRecord 只能读到静音（RMS≈11）；而底层 tinycap
             // （ALSA 直通）能正常录到主麦（RMS≈541）。因此改用 root 启动 tinycap 写
-            // WAV 文件，App 读取新增 PCM 数据送 Vosk。只支持 16kHz 立体声，取左声道。
-            val sampleRate = 16000
+            // WAV 文件，App 读取新增 PCM 数据送 Vosk。
+            // 更关键：rk809 的录音和播放共用同一个 I2S 时钟。若 tinycap 以 16kHz 录音，
+            // 会把 card0 的播放能力锁死到 16kHz，而厂商音频 HAL 固定用 48kHz 打开播放，
+            // 于是 pcm_open(PCM_CARD) 报 "cannot set hw params: Invalid argument"，
+            // 接着 HDMI 句柄泄漏、HAL 反复重试，飞牛音乐和提示音全部无声。
+            // 因此录音统一 48kHz（与 HAL 播放一致），App 内 3:1 降采样到 Vosk 的 16kHz。
+            val captureRate = 48000
+            val asrRate = 16000
             val wavFile = File(filesDir, "mic_capture.wav")
             val wavPath = wavFile.absolutePath
             // tinycap 以 root 创建的文件默认 600，App 读不了；先用 root 预创建并 chmod 666
             Su.run("rm -f $wavPath; touch $wavPath; chmod 666 $wavPath")
-            val capCmd = "tinycap $wavPath -D 0 -d 0 -c 2 -r $sampleRate -b 16"
+            val capCmd = "tinycap $wavPath -D 0 -d 0 -c 2 -r $captureRate -b 16"
             capProcess = Su.start(capCmd)
             Log.i(TAG, "tinycap started: $capCmd proc=$capProcess")
 
@@ -164,34 +170,42 @@ class VoiceService : Service() {
 
             val raf = RandomAccessFile(wavFile, "r")
             var readPos = 44L // 跳过 WAV 头
-            val pcmBuf = ByteArray(8192)   // 立体声交错，16bit
-            val monoBuf = ShortArray(4096) // 取左声道
+            val pcmBuf = ByteArray(8192)              // 48kHz 立体声交错，16bit
+            val monoBuf = ShortArray(pcmBuf.size / 12 + 4) // 3:1 降采样后 16kHz 单声道
             var dbgFrames = 0
             var dbgEnergy = 0.0
             try {
                 while (!stopRequested) {
                     val avail = raf.length() - readPos
-                    if (avail < 4) { Thread.sleep(20); continue }
+                    if (avail < 12) { Thread.sleep(20); continue }
                     raf.seek(readPos)
                     var toRead = minOf(pcmBuf.size.toLong(), avail).toInt()
-                    toRead = toRead / 4 * 4 // 按立体声帧(4字节)对齐
+                    toRead = toRead / 12 * 12 // 按 3 个立体声帧(12字节)对齐，保证 3:1 无余数
                     if (toRead <= 0) { Thread.sleep(20); continue }
                     val got = raf.read(pcmBuf, 0, toRead)
                     if (got <= 0) { Thread.sleep(20); continue }
                     readPos += got
-                    // 立体声 → 单声道（取左声道），16bit 小端
+                    // 48kHz 立体声 → 16kHz 单声道：双声道取平均 + 每 3 帧取平均（简易抗混叠）
                     val frames = got / 4
-                    for (i in 0 until frames) {
-                        val lo = pcmBuf[i * 4].toInt() and 0xff
-                        val hi = pcmBuf[i * 4 + 1].toInt() and 0xff
-                        monoBuf[i] = ((hi shl 8) or lo).toShort()
+                    var outFrames = 0
+                    var f = 0
+                    while (f + 2 < frames) {
+                        var sum = 0
+                        for (k in 0..2) {
+                            val b = (f + k) * 4
+                            val l = ((pcmBuf[b].toInt() and 0xff) or ((pcmBuf[b + 1].toInt()) shl 8)).toShort().toInt()
+                            val r = ((pcmBuf[b + 2].toInt() and 0xff) or ((pcmBuf[b + 3].toInt()) shl 8)).toShort().toInt()
+                            sum += (l + r) / 2
+                        }
+                        monoBuf[outFrames++] = (sum / 3).toShort()
+                        f += 3
                     }
                     // 每秒打印一次 RMS，便于判断咪头是否有声音进来
                     var e = 0.0
-                    for (i in 0 until frames) { val v = monoBuf[i].toDouble(); e += v * v }
+                    for (i in 0 until outFrames) { val v = monoBuf[i].toDouble(); e += v * v }
                     dbgEnergy += e
-                    dbgFrames += frames
-                    if (dbgFrames >= sampleRate) {
+                    dbgFrames += outFrames
+                    if (dbgFrames >= asrRate) {
                         val rms = kotlin.math.sqrt(dbgEnergy / dbgFrames)
                         Log.d(TAG, "AUDIO_RMS=${rms.toInt()} frames=$dbgFrames")
                         dbgFrames = 0; dbgEnergy = 0.0
@@ -209,7 +223,7 @@ class VoiceService : Service() {
                             Log.i(TAG, "WAKE(partial) '$partial' -> 立即播干啥")
                         }
                     }
-                    if (rec.acceptWaveForm(monoBuf, frames)) {
+                    if (outFrames > 0 && rec.acceptWaveForm(monoBuf, outFrames)) {
                         val json = rec.result
                         val text = JSONObject(json).optString("text", "").replace(" ", "")
                         if (text.isNotEmpty()) onFinalText(text)
