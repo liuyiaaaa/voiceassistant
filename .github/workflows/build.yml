@@ -23,17 +23,20 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      # 下载并缓存 Vosk 中文小模型（约 44MB），放入 assets/model-cn
-      - name: Cache Vosk model
-        id: cache-model
+      # 下载 sherpa-onnx Android JNI 库(arm64) 与中文流式 ASR 模型(int8, ~21MB)
+      - name: Cache sherpa-onnx assets
+        id: cache-sherpa
         uses: actions/cache@v4
         with:
-          path: app/src/main/assets/model-cn
-          key: vosk-model-small-cn-0.22
+          path: |
+            app/src/main/jniLibs/arm64-v8a
+            app/src/main/assets/asr-model
+            test_wavs
+          key: sherpa-onnx-2.0.4-zipformer-small-ctc-zh-int8-2025-04-01
 
-      - name: Fetch Vosk Chinese model
-        if: steps.cache-model.outputs.cache-hit != 'true'
-        run: bash scripts/fetch_model.sh
+      - name: Fetch sherpa-onnx libs and model
+        if: steps.cache-sherpa.outputs.cache-hit != 'true'
+        run: bash scripts/fetch_sherpa.sh
 
       - name: Show versions
         run: |
@@ -44,12 +47,14 @@ jobs:
         run: gradle assembleDebug --no-daemon --stacktrace
 
       - name: Rename APK
-        run: cp app/build/outputs/apk/debug/app-debug.apk VoiceAssistant-v2.1-debug.apk
+        run: cp app/build/outputs/apk/debug/app-debug.apk VoiceAssistant-v3.0-debug.apk
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: VoiceAssistant-v2.1-debug.apk
-          path: VoiceAssistant-v2.1-debug.apk
+          name: VoiceAssistant-v3.0-debug.apk
+          path: |
+            VoiceAssistant-v3.0-debug.apk
+            test_wavs
           if-no-files-found: error
           retention-days: 30

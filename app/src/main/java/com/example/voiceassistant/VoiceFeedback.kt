@@ -16,9 +16,18 @@ object VoiceFeedback {
     private const val TAG = "VoiceAssistant"
     @Volatile private var current: MediaPlayer? = null
 
+    @Volatile private var lastStartAt = 0L
+
     fun sayWake(ctx: Context) = play(ctx, R.raw.gansha, "干啥")
 
     fun sayOk(ctx: Context) = play(ctx, R.raw.haoye, "好耶")
+
+    /** 提示音是否正在播放：识别循环据此丢弃这段音频，避免把"干啥/好耶"自己识别成指令。
+     *  比固定 900ms 抑制精确得多，播完即可立刻继续听指令。 */
+    fun isSpeaking(): Boolean = try { current?.isPlaying == true } catch (_: Exception) { false }
+
+    /** 距上一次提示音开始的毫秒数，用于播完后的短尾音保护 */
+    fun sinceLastStartMs(): Long = System.currentTimeMillis() - lastStartAt
 
     private fun play(ctx: Context, resId: Int, label: String) {
         try {
@@ -32,6 +41,7 @@ object VoiceFeedback {
                 return
             }
             current = mp
+            lastStartAt = System.currentTimeMillis()
             if (Build.VERSION.SDK_INT >= 21) {
                 // 关键：必须用 USAGE_MEDIA + CONTENT_TYPE_MUSIC，与飞牛音乐同走 STREAM_MUSIC。
                 // 之前用 USAGE_ASSISTANCE_SONIFICATION + FLAG_AUDIBILITY_ENFORCED 时，

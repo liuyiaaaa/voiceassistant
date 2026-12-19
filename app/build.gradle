@@ -11,8 +11,8 @@ android {
         applicationId "com.example.voiceassistant"
         minSdk 24
         targetSdk 33
-        versionCode 12
-        versionName "2.1"
+        versionCode 13
+        versionName "3.0"
     }
 
     buildTypes {
@@ -42,7 +42,8 @@ dependencies {
     implementation 'androidx.core:core-ktx:1.13.1'
     implementation 'androidx.appcompat:appcompat:1.7.0'
 
-    // 离线语音识别：Vosk（自带 arm64-v8a 的 libvosk.so）
-    implementation 'com.alphacephei:vosk-android:0.3.47@aar'
-    implementation 'net.java.dev.jna:jna:5.13.0@aar'
+    // 离线语音识别：sherpa-onnx（官方 Kotlin API 源码已随工程打包在
+    // com/k2fsa/sherpa/onnx/，JNI 库由 scripts/fetch_sherpa.sh 下载到 jniLibs/，
+    // 无需任何 Maven 依赖，完全离线编译）
+
 }

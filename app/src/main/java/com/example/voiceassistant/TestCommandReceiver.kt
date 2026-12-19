@@ -15,6 +15,12 @@ class TestCommandReceiver : android.content.BroadcastReceiver() {
             "__wake__" -> { VoiceFeedback.sayWake(context.applicationContext); return }
             "__ok__" -> { VoiceFeedback.sayOk(context.applicationContext); return }
         }
+        // "__asr__<文本>"：把文本当作识别结果注入 VoiceService 状态机，
+        // 用于在没有麦克风输入时自测「唤醒→指令」链路与提示音
+        if (text.startsWith("__asr__")) {
+            VoiceService.inject(text.removePrefix("__asr__"))
+            return
+        }
         Thread { CommandProcessor.handle(context.applicationContext, text) }.start()
     }
 }

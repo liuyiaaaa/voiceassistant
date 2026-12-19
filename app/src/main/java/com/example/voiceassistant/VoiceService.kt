@@ -7,23 +7,31 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.media.AudioFormat
-import android.media.AudioRecord
-import android.media.MediaRecorder
 import android.os.Build
 import android.os.IBinder
 import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
-import org.json.JSONObject
-import org.vosk.Model
-import org.vosk.Recognizer
+import com.k2fsa.sherpa.onnx.EndpointConfig
+import com.k2fsa.sherpa.onnx.EndpointRule
+import com.k2fsa.sherpa.onnx.FeatureConfig
+import com.k2fsa.sherpa.onnx.OnlineModelConfig
+import com.k2fsa.sherpa.onnx.OnlineRecognizer
+import com.k2fsa.sherpa.onnx.OnlineRecognizerConfig
+import com.k2fsa.sherpa.onnx.OnlineStream
+import com.k2fsa.sherpa.onnx.OnlineZipformer2CtcModelConfig
 import java.io.File
 import java.io.RandomAccessFile
 
 /**
- * 前台常驻服务：麦克风采集 → Vosk 离线中文识别 → 指令解析执行
+ * 前台常驻服务：麦克风采集 → sherpa-onnx 流式中文识别 → 指令解析执行
+ *
+ * v3.0 相比 v2.1 的三处关键改动：
+ * 1. Vosk small(0.22) → sherpa-onnx streaming zipformer CTC int8 中文模型（流式逐字出结果）。
+ * 2. 指令不再等 endpoint 静音切分，partial 文本命中关键词即执行（连续 2 块确认）。
+ * 3. 提示音期间不喂音频给解码器 + 120ms 尾音保护，取代固定 900ms 抑制窗口。
+ * 仍然保持 48kHz tinycap 采集 + App 内 3:1 降采样，避免 rk809 声卡时钟冲突。
  */
 class VoiceService : Service() {
 
@@ -36,6 +44,9 @@ class VoiceService : Service() {
         @Volatile var status = "未启动"
         @Volatile var lastHeard = ""
         @Volatile var lastResult = ""
+        // 供 adb 注入识别文本，端到端自测状态机（不依赖麦克风）
+        @Volatile var injectedText: String? = null
+        fun inject(t: String) { injectedText = t }
 
         fun start(ctx: Context) {
             val i = Intent(ctx, VoiceService::class.java)
@@ -54,14 +65,18 @@ class VoiceService : Service() {
     @Volatile private var stopRequested = false
     private var worker: Thread? = null
     private var capProcess: Process? = null
-    private var record: AudioRecord? = null
-    private var recognizer: Recognizer? = null
-    private var model: Model? = null
+    private var recognizer: OnlineRecognizer? = null
+    private var stream: OnlineStream? = null
     @Volatile private var awakeUntil = 0L
-    // 播放提示音期间抑制识别，避免把“干啥/好耶”自己录进去误触发指令
-    @Volatile private var suppressUntil = 0L
-    // partial 实时识别已触发过唤醒，避免 final 结果重复播“干啥”
-    @Volatile private var wakeAlertedForPartial = false
+    // 提示音播完后的短尾音保护（比旧的固定 900ms 抑制精确得多）
+    @Volatile private var tailGuardUntil = 0L
+    // 当前识别流是否已经处理过动作，避免 endpoint 重复执行
+    private var streamHandled = false
+    private var lastPartial = ""
+    private var cmdHits = 0
+    private var decodeCount = 0
+    private var decodeCostMs = 0L
+    private var feedSamples = 0L
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -101,10 +116,6 @@ class VoiceService : Service() {
 
     override fun onDestroy() {
         stopRequested = true
-        // 唤醒可能阻塞在 read() 的线程，并停止 tinycap
-        try { record?.stop() } catch (_: Exception) {}
-        try { record?.release() } catch (_: Exception) {}
-        record = null
         try { capProcess?.destroy() } catch (_: Exception) {}
         capProcess = null
         Su.run("pkill tinycap")
@@ -129,67 +140,104 @@ class VoiceService : Service() {
 
             // 2. 准备模型（首次从 assets 解压到 filesDir）
             val modelDir = prepareModel()
-            status = "加载模型…"
-            val m = Model(modelDir.absolutePath)
-            model = m
-            val rec = Recognizer(m, 16000.0f)
+            status = "加载 sherpa-onnx 模型…"
+            val tInit = SystemClock.elapsedRealtime()
+            val cfg = OnlineRecognizerConfig(
+                featConfig = FeatureConfig(sampleRate = 16000, featureDim = 80),
+                modelConfig = OnlineModelConfig(
+                    zipformer2Ctc = OnlineZipformer2CtcModelConfig(
+                        model = File(modelDir, "model.int8.onnx").absolutePath
+                    ),
+                    tokens = File(modelDir, "tokens.txt").absolutePath,
+                    numThreads = 2,
+                    provider = "cpu",
+                    debug = false,
+                ),
+                // 断句只作兜底；短指令靠 partial 立即命中，不等静音
+                endpointConfig = EndpointConfig(
+                    rule1 = EndpointRule(false, 1.6f, 0.0f),
+                    rule2 = EndpointRule(true, 0.8f, 0.0f),
+                    rule3 = EndpointRule(false, 0.0f, 12.0f),
+                ),
+                enableEndpoint = true,
+                decodingMethod = "greedy_search",
+                maxActivePaths = 4,
+            )
+            val rec = OnlineRecognizer(assetManager = null, config = cfg)
             recognizer = rec
+            val st = rec.createStream()
+            stream = st
+            Log.i(TAG, "ASR_INIT sherpa-onnx zipformer-ctc-int8 in ${SystemClock.elapsedRealtime() - tInit}ms")
             status = "正在聆听…"
 
             // 3. 开始录音
-            // 关键：这块 RK3568 车机的 Android audio policy 把 AudioSource.MIC 路由到
-            // AUDIO_DEVICE_NONE，AudioRecord 只能读到静音（RMS≈11）；而底层 tinycap
-            // （ALSA 直通）能正常录到主麦（RMS≈541）。因此改用 root 启动 tinycap 写
-            // WAV 文件，App 读取新增 PCM 数据送 Vosk。
-            // 更关键：rk809 的录音和播放共用同一个 I2S 时钟。若 tinycap 以 16kHz 录音，
-            // 会把 card0 的播放能力锁死到 16kHz，而厂商音频 HAL 固定用 48kHz 打开播放，
-            // 于是 pcm_open(PCM_CARD) 报 "cannot set hw params: Invalid argument"，
-            // 接着 HDMI 句柄泄漏、HAL 反复重试，飞牛音乐和提示音全部无声。
-            // 因此录音统一 48kHz（与 HAL 播放一致），App 内 3:1 降采样到 Vosk 的 16kHz。
+            // 这块 RK3568 车机的 Android audio policy 把 AudioSource.MIC 路由到
+            // AUDIO_DEVICE_NONE，AudioRecord 只能读到静音；底层 tinycap（ALSA 直通）
+            // 能正常录到主麦。更关键的是 rk809 录音与播放共用 I2S 时钟：16kHz 录音
+            // 会把播放能力锁死到 16kHz，而厂商 HAL 固定用 48kHz 打开播放，导致
+            // pcm_open 失败、HDMI 句柄泄漏、所有声音消失。故录音统一 48kHz。
             val captureRate = 48000
             val asrRate = 16000
             val wavFile = File(filesDir, "mic_capture.wav")
             val wavPath = wavFile.absolutePath
-            // tinycap 以 root 创建的文件默认 600，App 读不了；先用 root 预创建并 chmod 666
             Su.run("rm -f $wavPath; touch $wavPath; chmod 666 $wavPath")
             val capCmd = "tinycap $wavPath -D 0 -d 0 -c 2 -r $captureRate -b 16"
             capProcess = Su.start(capCmd)
             Log.i(TAG, "tinycap started: $capCmd proc=$capProcess")
 
-            // 等 WAV 头（44 字节）写入
             var waited = 0
             while (wavFile.length() < 44 && waited < 5000 && !stopRequested) {
-                Thread.sleep(100); waited += 100
+                Thread.sleep(50); waited += 50
             }
             if (wavFile.length() < 44) {
                 status = "录音启动失败（tinycap 未生成文件）"
                 running = false
                 return
             }
-            status = "正在聆听…"
 
             val raf = RandomAccessFile(wavFile, "r")
-            var readPos = 44L // 跳过 WAV 头
-            val pcmBuf = ByteArray(8192)              // 48kHz 立体声交错，16bit
-            val monoBuf = ShortArray(pcmBuf.size / 12 + 4) // 3:1 降采样后 16kHz 单声道
+            var readPos = 44L
+            // 3072 字节 = 256 个 48kHz 立体声帧 = 16ms 音频 → 256 帧 16kHz 单声道
+            val pcmBuf = ByteArray(3072)
+            val monoBuf = ShortArray(260)
+            val fbuf = FloatArray(260)
             var dbgFrames = 0
             var dbgEnergy = 0.0
             try {
                 while (!stopRequested) {
+                    // adb 注入文本：走与真实识别完全相同的状态机，便于自测
+                    injectedText?.let {
+                        injectedText = null
+                        streamHandled = false
+                        Log.i(TAG, "INJECT: $it")
+                        onRecognizedText(normalize(it), final = true)
+                    }
+
+                    val speaking = VoiceFeedback.isSpeaking()
+                    if (speaking || SystemClock.elapsedRealtime() < tailGuardUntil) {
+                        // 提示音期间把文件读指针推进但不喂解码器，避免自录回声；
+                        // 播完后再留 120ms 尾音保护
+                        if (speaking) tailGuardUntil = SystemClock.elapsedRealtime() + 120
+                        drain(raf, readPos)?.let { readPos = it }
+                        Thread.sleep(5)
+                        continue
+                    }
+
                     val avail = raf.length() - readPos
-                    if (avail < 12) { Thread.sleep(20); continue }
+                    if (avail < 12) { Thread.sleep(5); continue }
                     raf.seek(readPos)
                     var toRead = minOf(pcmBuf.size.toLong(), avail).toInt()
-                    toRead = toRead / 12 * 12 // 按 3 个立体声帧(12字节)对齐，保证 3:1 无余数
-                    if (toRead <= 0) { Thread.sleep(20); continue }
+                    toRead = toRead / 12 * 12 // 按 3 个立体声帧对齐，保证 3:1 无余数
+                    if (toRead <= 0) { Thread.sleep(5); continue }
                     val got = raf.read(pcmBuf, 0, toRead)
-                    if (got <= 0) { Thread.sleep(20); continue }
+                    if (got <= 0) { Thread.sleep(5); continue }
                     readPos += got
-                    // 48kHz 立体声 → 16kHz 单声道：双声道取平均 + 每 3 帧取平均（简易抗混叠）
+
+                    // 48kHz 立体声 → 16kHz 单声道：双声道平均 + 每 3 帧平均（简易抗混叠）
                     val frames = got / 4
                     var outFrames = 0
                     var f = 0
-                    while (f + 2 < frames) {
+                    while (f + 2 < frames && outFrames < monoBuf.size) {
                         var sum = 0
                         for (k in 0..2) {
                             val b = (f + k) * 4
@@ -197,10 +245,13 @@ class VoiceService : Service() {
                             val r = ((pcmBuf[b + 2].toInt() and 0xff) or ((pcmBuf[b + 3].toInt()) shl 8)).toShort().toInt()
                             sum += (l + r) / 2
                         }
-                        monoBuf[outFrames++] = (sum / 3).toShort()
+                        monoBuf[outFrames] = (sum / 3).toShort()
+                        fbuf[outFrames] = monoBuf[outFrames] / 32768.0f
+                        outFrames++
                         f += 3
                     }
-                    // 每秒打印一次 RMS，便于判断咪头是否有声音进来
+                    if (outFrames <= 0) continue
+
                     var e = 0.0
                     for (i in 0 until outFrames) { val v = monoBuf[i].toDouble(); e += v * v }
                     dbgEnergy += e
@@ -210,23 +261,38 @@ class VoiceService : Service() {
                         Log.d(TAG, "AUDIO_RMS=${rms.toInt()} frames=$dbgFrames")
                         dbgFrames = 0; dbgEnergy = 0.0
                     }
-                    // 实时部分识别：唤醒词一说出口就立即响应，不用等静音切分（大幅降低延迟）
-                    if (Prefs.wake(this) && SystemClock.elapsedRealtime() >= suppressUntil
-                        && SystemClock.elapsedRealtime() >= awakeUntil) {
-                        val partial = try {
-                            JSONObject(rec.partialResult).optString("partial", "").replace(" ", "")
-                        } catch (_: Exception) { "" }
-                        if (isWakeLike(partial)) {
-                            wakeAlertedForPartial = true
-                            awakeUntil = SystemClock.elapsedRealtime() + 8000
-                            sayWake()
-                            Log.i(TAG, "WAKE(partial) '$partial' -> 立即播干啥")
-                        }
+
+                    st.acceptWaveform(fbuf.copyOf(outFrames), asrRate)
+                    feedSamples += outFrames
+                    val t0 = SystemClock.elapsedRealtime()
+                    while (rec.isReady(st)) rec.decode(st)
+                    decodeCostMs += SystemClock.elapsedRealtime() - t0
+                    decodeCount++
+
+                    val text = normalize(rec.getResult(st).text)
+                    if (text != lastPartial) {
+                        lastPartial = text
+                        if (text.isNotEmpty()) Log.d(TAG, "PARTIAL: $text")
                     }
-                    if (outFrames > 0 && rec.acceptWaveForm(monoBuf, outFrames)) {
-                        val json = rec.result
-                        val text = JSONObject(json).optString("text", "").replace(" ", "")
-                        if (text.isNotEmpty()) onFinalText(text)
+                    onStreamText(text)
+
+                    if (rec.isEndpoint(st)) {
+                        val finalText = normalize(rec.getResult(st).text)
+                        if (finalText.isNotEmpty() && !streamHandled) {
+                            Log.i(TAG, "ENDPOINT: $finalText")
+                            onRecognizedText(finalText, final = true)
+                        }
+                        rec.reset(st)
+                        lastPartial = ""
+                        streamHandled = false
+                        cmdHits = 0
+                    }
+
+                    if (decodeCount >= 100) {
+                        val audioMs = feedSamples * 1000.0 / asrRate
+                        val rtf = decodeCostMs / audioMs
+                        Log.i(TAG, String.format("ASR_PERF decode=%.1fms/block rtf=%.3f", decodeCostMs / 100.0, rtf))
+                        decodeCount = 0; decodeCostMs = 0L; feedSamples = 0L
                     }
                 }
             } finally {
@@ -236,29 +302,36 @@ class VoiceService : Service() {
             Log.e(TAG, "voice loop error", t)
             status = "错误：${t.message}"
         } finally {
-            try { record?.stop() } catch (_: Exception) {}
-            try { record?.release() } catch (_: Exception) {}
-            record = null
-            // 停止 tinycap 录音进程
             try { capProcess?.destroy() } catch (_: Exception) {}
             capProcess = null
             Su.run("pkill tinycap")
-            try { recognizer?.close() } catch (_: Exception) {}
+            try { stream?.release() } catch (_: Exception) {}
+            stream = null
+            try { recognizer?.release() } catch (_: Exception) {}
             recognizer = null
-            try { model?.close() } catch (_: Exception) {}
-            model = null
             running = false
         }
     }
 
-    /** 把 assets/model-cn 解压到 filesDir/model-cn（已存在则跳过） */
+    /** 丢弃一段录音数据，返回新的读位置（提示音期间用） */
+    private fun drain(raf: RandomAccessFile, pos: Long): Long? {
+        val avail = raf.length() - pos
+        if (avail < 12) return null
+        val skip = minOf(avail, 8192L)
+        raf.seek(pos)
+        val buf = ByteArray(skip.toInt())
+        val got = raf.read(buf)
+        return if (got > 0) pos + got else null
+    }
+
+    /** 把 assets/asr-model 解压到 filesDir/asr-model（已存在则跳过） */
     private fun prepareModel(): File {
-        val out = File(filesDir, "model-cn")
+        val out = File(filesDir, "asr-model")
         val marker = File(out, ".extracted")
-        if (marker.exists()) return out
+        if (marker.exists() && File(out, "model.int8.onnx").length() > 100000) return out
         status = "首次解压语音模型…"
         out.deleteRecursively()
-        copyAssets("model-cn", out)
+        copyAssets("asr-model", out)
         marker.writeText("ok")
         return out
     }
@@ -281,52 +354,87 @@ class VoiceService : Service() {
         }
     }
 
-    private fun onFinalText(text: String) {
-        // 播放“干啥/好耶”期间，tinycap 会把提示音自己录进去，这段识别结果丢弃
-        if (SystemClock.elapsedRealtime() < suppressUntil) {
-            Log.d(TAG, "ignored (prompt playing): $text")
+    /** 规范化识别文本：去掉空格、常见标点 */
+    private fun normalize(s: String): String =
+        s.replace(" ", "").replace("，", "").replace("。", "")
+            .replace("、", "").replace("？", "").replace("！", "").trim()
+
+    /** 流式文本即时判定：唤醒词/指令关键词一出现就动作，不等 endpoint */
+    private fun onStreamText(text: String) {
+        if (text.isEmpty()) return
+        val now = SystemClock.elapsedRealtime()
+        val wake = Prefs.wake(this)
+        if (wake && now >= awakeUntil) {
+            if (isWakeLike(text)) {
+                val rest = stripWake(text)
+                // 连读「你好贝贝音量加大」：同一句唤醒+指令，直接执行
+                if (rest.length >= 2 && CommandProcessor.hasCommand(rest)) {
+                    awakeUntil = 0
+                    streamHandled = true
+                    dispatchWithFeedback(rest)
+                } else {
+                    awakeUntil = now + 8000
+                    streamHandled = true
+                    sayWake()
+                    Log.i(TAG, "T_WAKE partial='$text'")
+                }
+                cmdHits = 0
+                return
+            }
+            cmdHits = 0
             return
         }
+        // 唤醒窗口中（或免唤醒模式）：命中指令关键词，连续 2 块确认后立刻执行
+        if (CommandProcessor.hasCommand(text)) {
+            cmdHits++
+            if (cmdHits >= 2 && !streamHandled) {
+                streamHandled = true
+                awakeUntil = 0
+                Log.i(TAG, "T_CMD partial='$text' hits=$cmdHits")
+                dispatchWithFeedback(text)
+                cmdHits = 0
+            }
+        } else {
+            cmdHits = 0
+        }
+    }
+
+    /** endpoint 最终文本兜底 / adb 注入文本入口 */
+    private fun onRecognizedText(text: String, final: Boolean) {
+        if (text.isEmpty()) return
         lastHeard = text
-        Log.i(TAG, "HEARD: $text")
+        Log.i(TAG, "HEARD${if (final) "(final)" else ""}: $text")
         val wake = Prefs.wake(this)
         if (!wake) {
-            // 免唤醒模式：直接执行，执行成功也播“好耶”
+            streamHandled = true
             dispatchWithFeedback(text)
             return
         }
-        val compact = text.replace(" ", "")
-        if (isWakeLike(compact)) {
-            Log.i(TAG, "WAKE(final) text='$text' partialAlerted=$wakeAlertedForPartial")
-            val toDispatch = stripWake(compact)
-            // 连读：同一句里唤醒词后面还带了指令，直接执行（兼容老习惯）
+        if (isWakeLike(text)) {
+            val toDispatch = stripWake(text)
             if (toDispatch.length >= 2 && CommandProcessor.hasCommand(toDispatch)) {
                 awakeUntil = 0
-                wakeAlertedForPartial = false
+                streamHandled = true
                 dispatchWithFeedback(toDispatch)
                 return
             }
-            // partial 已经播过“干啥”了，final 就不再重复播，只重置标志
-            if (wakeAlertedForPartial) {
-                wakeAlertedForPartial = false
-                awakeUntil = SystemClock.elapsedRealtime() + 8000
-                return
-            }
-            // 纯唤醒：播“干啥”，进入等待指令窗口，本句不执行任何指令
             awakeUntil = SystemClock.elapsedRealtime() + 8000
+            streamHandled = true
             sayWake()
+            Log.i(TAG, "T_WAKE final='$text'")
             return
         }
-        // 等待指令窗口内：把整句当指令执行
         if (SystemClock.elapsedRealtime() < awakeUntil) {
             awakeUntil = 0
+            streamHandled = true
+            Log.i(TAG, "T_CMD final='$text'")
             dispatchWithFeedback(text)
         } else {
             Log.d(TAG, "ignored (no wake word): $text")
         }
     }
 
-    /** 执行指令；执行成功播“好耶”，播放期间抑制识别避免自录误触发 */
+    /** 执行指令；执行成功播“好耶”，播放期间不喂音频避免自录误触发 */
     private fun dispatchWithFeedback(text: String) {
         val result = CommandProcessor.handle(this, text)
         if (result.isNotEmpty()) {
@@ -334,7 +442,7 @@ class VoiceService : Service() {
         }
     }
 
-    /** 是否唤醒词（精确谐音表 + 短句宽松开头），供 partial 实时识别与 final 共用 */
+    /** 是否唤醒词（精确谐音表 + 短句宽松开头） */
     private fun isWakeLike(compact: String): Boolean {
         if (compact.isEmpty()) return false
         val wakes = listOf(
@@ -354,19 +462,25 @@ class VoiceService : Service() {
         )
         val hit = wakes.firstOrNull { compact.contains(it) }
         if (hit != null) return compact.substringAfter(hit).trim()
-        // loose 命中：去掉开头的“你好/您好/贝贝…”两个字
         val wakeHeads = listOf("你好", "您好", "贝贝", "卑微", "北北", "小车", "嗨")
         val head = wakeHeads.firstOrNull { compact.startsWith(it) }
         return if (head != null) compact.substring(head.length).trim() else compact
     }
 
     private fun sayWake() {
-        suppressUntil = SystemClock.elapsedRealtime() + 900
+        tailGuardUntil = SystemClock.elapsedRealtime() + 120
         VoiceFeedback.sayWake(this)
+        // 唤醒词本身的音频不再参与后续指令识别
+        try { stream?.let { recognizer?.reset(it) } } catch (_: Exception) {}
+        lastPartial = ""
+        cmdHits = 0
     }
 
     private fun sayOk() {
-        suppressUntil = SystemClock.elapsedRealtime() + 900
+        tailGuardUntil = SystemClock.elapsedRealtime() + 120
         VoiceFeedback.sayOk(this)
+        try { stream?.let { recognizer?.reset(it) } } catch (_: Exception) {}
+        lastPartial = ""
+        cmdHits = 0
     }
 }
