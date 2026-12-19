@@ -33,11 +33,14 @@ object VoiceFeedback {
             }
             current = mp
             if (Build.VERSION.SDK_INT >= 21) {
+                // 关键：必须用 USAGE_MEDIA + CONTENT_TYPE_MUSIC，与飞牛音乐同走 STREAM_MUSIC。
+                // 之前用 USAGE_ASSISTANCE_SONIFICATION + FLAG_AUDIBILITY_ENFORCED 时，
+                // RK3568 的 audio policy 会把 Playback Path 切成 OFF，导致播完提示音后
+                // 所有声音（含音乐）全部消失。改成 MEDIA 后播放/暂停都不会切通路。
                 mp.setAudioAttributes(
                     AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                        .setFlags(AudioAttributes.FLAG_AUDIBILITY_ENFORCED)
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                         .build()
                 )
             } else {
