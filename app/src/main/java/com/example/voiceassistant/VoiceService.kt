@@ -141,8 +141,10 @@ class VoiceService : Service() {
             // WAV 文件，App 读取新增 PCM 数据送 Vosk。只支持 16kHz 立体声，取左声道。
             val sampleRate = 16000
             val wavFile = File(filesDir, "mic_capture.wav")
-            if (wavFile.exists()) wavFile.delete()
-            val capCmd = "tinycap ${wavFile.absolutePath} -D 0 -d 0 -c 2 -r $sampleRate -b 16"
+            val wavPath = wavFile.absolutePath
+            // tinycap 以 root 创建的文件默认 600，App 读不了；先用 root 预创建并 chmod 666
+            Su.run("rm -f $wavPath; touch $wavPath; chmod 666 $wavPath")
+            val capCmd = "tinycap $wavPath -D 0 -d 0 -c 2 -r $sampleRate -b 16"
             capProcess = Su.start(capCmd)
             Log.i(TAG, "tinycap started: $capCmd proc=$capProcess")
 
