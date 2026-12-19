@@ -26,4 +26,21 @@ object Su {
             Log.w(TAG, "su run fail: $cmd", e)
         }
     }
+
+    /** 常驻方式启动命令：通过 su 的 stdin 写入命令，不写 exit，保持进程运行。
+     *  注意：这块板子的 su 不支持 -c 参数（invalid uid/gid '-c'），必须用 stdin 管道。 */
+    fun start(cmd: String): Process? {
+        return try {
+            val p = ProcessBuilder("su").redirectErrorStream(true).start()
+            val w = p.outputStream.bufferedWriter()
+            w.write(cmd)
+            w.write("\n")
+            w.flush() // 不关闭、不写 exit，让 tinycap 持续运行
+            Log.i(TAG, "su started: $cmd")
+            p
+        } catch (e: Exception) {
+            Log.w(TAG, "su start fail: $cmd", e)
+            null
+        }
+    }
 }

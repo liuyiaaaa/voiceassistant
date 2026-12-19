@@ -37,7 +37,7 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
-            android:text="需要唤醒词（先说 你好小车）" />
+            android:text="需要唤醒词（先说 你好贝贝）" />
 
         <CheckBox
             android:id="@+id/cb_boot"

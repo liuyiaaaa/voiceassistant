@@ -72,7 +72,7 @@ class VoiceService : Service() {
         )
         val noti = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("语音助手运行中")
-            .setContentText("说：导航到天安门 / 下一首 / 音量加大 …")
+            .setContentText("先说“你好贝贝”，再说出指令（导航/下一首/音量…）")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentIntent(pi)
             .setOngoing(true)
@@ -142,10 +142,9 @@ class VoiceService : Service() {
             val sampleRate = 16000
             val wavFile = File(filesDir, "mic_capture.wav")
             if (wavFile.exists()) wavFile.delete()
-            val capCmd = "exec tinycap ${wavFile.absolutePath} -D 0 -d 0 -c 2 -r $sampleRate -b 16"
-            capProcess = ProcessBuilder("su", "-c", capCmd)
-                .redirectErrorStream(true).start()
-            Log.i(TAG, "tinycap started: $capCmd")
+            val capCmd = "tinycap ${wavFile.absolutePath} -D 0 -d 0 -c 2 -r $sampleRate -b 16"
+            capProcess = Su.start(capCmd)
+            Log.i(TAG, "tinycap started: $capCmd proc=$capProcess")
 
             // 等 WAV 头（44 字节）写入
             var waited = 0
@@ -259,7 +258,7 @@ class VoiceService : Service() {
             CommandProcessor.handle(this, text)
             return
         }
-        val wakes = listOf("你好小车", "你好小助手", "你好语音助手", "小车小车", "你好车机")
+        val wakes = listOf("你好贝贝", "你好北北", "贝贝贝贝", "你好小车", "你好车机")
         val hit = wakes.firstOrNull { text.contains(it) }
         if (hit != null) {
             awakeUntil = SystemClock.elapsedRealtime() + 8000
