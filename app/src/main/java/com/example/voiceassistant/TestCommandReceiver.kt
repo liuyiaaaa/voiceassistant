@@ -10,6 +10,11 @@ import android.content.Intent
 class TestCommandReceiver : android.content.BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val text = intent.getStringExtra("text") ?: return
+        // 测试语音反馈：--es text "__wake__" 播“干啥”，"__ok__" 播“好耶”
+        when (text) {
+            "__wake__" -> { VoiceFeedback.sayWake(context.applicationContext); return }
+            "__ok__" -> { VoiceFeedback.sayOk(context.applicationContext); return }
+        }
         Thread { CommandProcessor.handle(context.applicationContext, text) }.start()
     }
 }

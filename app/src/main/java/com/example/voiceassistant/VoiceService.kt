@@ -8,10 +8,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioFormat
-import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
-import android.media.ToneGenerator
 import android.os.Build
 import android.os.IBinder
 import android.os.SystemClock
@@ -60,6 +58,8 @@ class VoiceService : Service() {
     private var recognizer: Recognizer? = null
     private var model: Model? = null
     @Volatile private var awakeUntil = 0L
+    // 播放提示音期间抑制识别，避免把“干啥/好耶”自己录进去误触发指令
+    @Volatile private var suppressUntil = 0L
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -72,7 +72,7 @@ class VoiceService : Service() {
         )
         val noti = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("语音助手运行中")
-            .setContentText("先说“你好贝贝”，再说出指令（导航/下一首/音量…）")
+            .setContentText("说“你好贝贝”，听到“干啥”后说指令（导航/下一首/音量…）")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentIntent(pi)
             .setOngoing(true)
@@ -253,11 +253,17 @@ class VoiceService : Service() {
     }
 
     private fun onFinalText(text: String) {
+        // 播放“干啥/好耶”期间，tinycap 会把提示音自己录进去，这段识别结果丢弃
+        if (SystemClock.elapsedRealtime() < suppressUntil) {
+            Log.d(TAG, "ignored (prompt playing): $text")
+            return
+        }
         lastHeard = text
         Log.i(TAG, "HEARD: $text")
         val wake = Prefs.wake(this)
         if (!wake) {
-            CommandProcessor.handle(this, text)
+            // 免唤醒模式：直接执行，执行成功也播“好耶”
+            dispatchWithFeedback(text)
             return
         }
         // Vosk 中文小模型对“你好贝贝”识别不稳定，实测谐音有“您好卑微/你好北北”等，
@@ -273,33 +279,43 @@ class VoiceService : Service() {
         val looseHit = compact.length <= 8 && wakeHeads.any { compact.startsWith(it) }
         val hit = wakes.firstOrNull { compact.contains(it) }
         if (hit != null || looseHit) {
-            awakeUntil = SystemClock.elapsedRealtime() + 15000
-            beep()
             Log.i(TAG, "WAKE hit='$hit' loose=$looseHit text='$text'")
-            // 有精确命中就去掉唤醒词部分；loose 命中时唤醒词谐音不固定，
-            // 直接把整句交给 CommandProcessor（它按 contains 匹配关键词，前缀不影响）。
-            // 仅当句子里确实含有指令关键词时才执行，避免单纯唤醒词被误当指令。
+            // 连读：同一句里唤醒词后面还带了指令，直接执行（兼容老习惯）
             val toDispatch = if (hit != null) compact.substringAfter(hit).trim() else compact
             if (toDispatch.length >= 2 && CommandProcessor.hasCommand(toDispatch)) {
                 awakeUntil = 0
-                CommandProcessor.handle(this, toDispatch)
+                dispatchWithFeedback(toDispatch)
+                return
             }
+            // 纯唤醒：播“干啥”，进入等待指令窗口，本句不执行任何指令
+            awakeUntil = SystemClock.elapsedRealtime() + 8000
+            sayWake()
             return
         }
+        // 等待指令窗口内：把整句当指令执行
         if (SystemClock.elapsedRealtime() < awakeUntil) {
             awakeUntil = 0
-            CommandProcessor.handle(this, text)
+            dispatchWithFeedback(text)
         } else {
             Log.d(TAG, "ignored (no wake word): $text")
         }
     }
 
-    private fun beep() {
-        try {
-            val tg = ToneGenerator(AudioManager.STREAM_MUSIC, 60)
-            tg.startTone(ToneGenerator.TONE_PROP_BEEP, 120)
-            Thread.sleep(150)
-            tg.release()
-        } catch (_: Exception) {}
+    /** 执行指令；执行成功播“好耶”，播放期间抑制识别避免自录误触发 */
+    private fun dispatchWithFeedback(text: String) {
+        val result = CommandProcessor.handle(this, text)
+        if (result.isNotEmpty()) {
+            sayOk()
+        }
+    }
+
+    private fun sayWake() {
+        suppressUntil = SystemClock.elapsedRealtime() + 1500
+        VoiceFeedback.sayWake(this)
+    }
+
+    private fun sayOk() {
+        suppressUntil = SystemClock.elapsedRealtime() + 1500
+        VoiceFeedback.sayOk(this)
     }
 }
