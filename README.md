@@ -16,14 +16,18 @@ RK3568 Android 12 车机用的离线语音控制 APP。
 | 音量 | 音量加、音量减、静音、最大音量 |
 | 其它 | 打开音乐、打开地图、返回桌面 |
 
-唤醒方式（可在 APP 里开关）：默认需要先说 **“你好小车”**，8 秒内说指令；
+唤醒方式（可在 APP 里开关）：默认需要先说 **“你好贝贝”**，15 秒内说指令；
 关掉“需要唤醒词”后可直接说指令。
+
+> Vosk 中文小模型对唤醒词识别不稳定，实测可能识别成“您好卑微/您好卑鄙”等谐音，
+> 程序已做谐音容错：以“你好/您好/贝贝/卑微/北北/小车”开头的短句都会视为唤醒。
 
 ## 实现说明
 
 | 能力 | 实现方式 |
 | --- | --- |
-| 语音识别 | Vosk 离线 ASR，16kHz 单声道 PCM |
+| 语音识别 | Vosk 离线 ASR，16kHz 立体声采集取左声道（RK809 底层不支持 16k 单声道） |
+| 麦克风采集 | 因车机 audio policy 把 `AudioSource.MIC` 路由到 `AUDIO_DEVICE_NONE`（只能录到静音），改用 root 启动 `tinycap` 直接录音，App 读取 WAV 送 Vosk |
 | 导航 | 目的地先经 Photon 免费地理编码（无需 Key）取经纬度，WGS84→GCJ-02，再发高德车机版 `androidauto://navi?...&lat=..&lon=..` 直达导航引导（不带坐标只会打开地图/需要手点） |
 | 切歌/暂停 | `AudioManager.dispatchMediaKeyEvent` 发给当前媒体会话（飞牛音乐 `com.trim.music`） |
 | 打电话 | `Intent.ACTION_CALL` + `tel:`（有拨号权限直接拨，否则拉起拨号盘） |
@@ -41,7 +45,8 @@ gradle assembleDebug
 ```
 
 推送到 GitHub 后 Actions（`.github/workflows/build.yml`）会自动下载模型并编译，
-在 Actions 运行页面底部下载 `VoiceAssistant-v1.0-debug-apk`。
+在 Actions 运行页面底部下载 APK。也可直接从 Release 下载最新实测版：
+https://github.com/liuyiaaaa/voiceassistant/releases/download/v1.6/VoiceAssistant-v1.6-debug.apk
 
 ## 安装与授权
 
