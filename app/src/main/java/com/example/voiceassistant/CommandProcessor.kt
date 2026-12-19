@@ -26,6 +26,19 @@ object CommandProcessor {
     private const val MUSIC_PKG = "com.trim.music"
     private val main = Handler(Looper.getMainLooper())
 
+    /** 判断文本里是否含有可执行的指令关键词（用于唤醒后判断是否有指令） */
+    fun hasCommand(raw: String): Boolean {
+        val t = raw.replace(" ", "").trim()
+        if (t.isEmpty()) return false
+        return containsAny(
+            t,
+            "倒车", "下一首", "下一曲", "切歌", "换一首", "上一首", "上一曲",
+            "暂停", "停止播放", "播放", "静音", "音量", "大声", "小声", "声音大", "声音小", "大点声", "小点声",
+            "打电话", "拨打", "打给", "呼叫", "回家", "去公司", "回公司",
+            "导航", "我要去", "带我去", "打开音乐", "打开地图", "返回桌面", "回桌面", "主界面", "主页"
+        )
+    }
+
     /** 返回识别到的动作描述，未识别返回空串 */
     fun handle(ctx: Context, raw: String): String {
         val t = raw.replace(" ", "").trim()
@@ -76,12 +89,14 @@ object CommandProcessor {
             am.setStreamVolume(AudioManager.STREAM_MUSIC, am.getStreamMaxVolume(AudioManager.STREAM_MUSIC), AudioManager.FLAG_SHOW_UI)
             return "音量最大"
         }
-        if (containsAny(t, "音量加大", "音量加", "调大音量", "加大音量", "大声点", "声音大", "音量大", "大点声")) {
+        if (containsAny(t, "音量加大", "音量加", "调大音量", "加大音量", "大声点", "声音大", "音量大", "大点声")
+            || (t.contains("音量") && containsAny(t, "大", "加", "高"))) {
             val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
             am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
             return "音量加大"
         }
-        if (containsAny(t, "音量减小", "音量减", "调小音量", "减小音量", "小声点", "声音小", "音量小", "小点声")) {
+        if (containsAny(t, "音量减小", "音量减", "调小音量", "减小音量", "小声点", "声音小", "音量小", "小点声")
+            || (t.contains("音量") && containsAny(t, "小", "减", "低"))) {
             val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
             am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
             return "音量减小"

@@ -276,11 +276,13 @@ class VoiceService : Service() {
             awakeUntil = SystemClock.elapsedRealtime() + 15000
             beep()
             Log.i(TAG, "WAKE hit='$hit' loose=$looseHit text='$text'")
-            // 有精确命中就去掉唤醒词部分；兜底命中且整句就是唤醒词(无指令)则只唤醒
-            val rest = if (hit != null) compact.substringAfter(hit).trim() else ""
-            if (rest.length >= 2) {
+            // 有精确命中就去掉唤醒词部分；loose 命中时唤醒词谐音不固定，
+            // 直接把整句交给 CommandProcessor（它按 contains 匹配关键词，前缀不影响）。
+            // 仅当句子里确实含有指令关键词时才执行，避免单纯唤醒词被误当指令。
+            val toDispatch = if (hit != null) compact.substringAfter(hit).trim() else compact
+            if (toDispatch.length >= 2 && CommandProcessor.hasCommand(toDispatch)) {
                 awakeUntil = 0
-                CommandProcessor.handle(this, rest)
+                CommandProcessor.handle(this, toDispatch)
             }
             return
         }
