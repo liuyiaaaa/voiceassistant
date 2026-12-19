@@ -90,6 +90,15 @@ object CommandProcessor {
         if (containsAny(t, "打电话", "拨打", "打给", "呼叫")) {
             return handleCall(ctx, t)
         }
+        // 回家 / 去公司（必须放在通用“导航”之前，否则“导航回家”会被当地名去地理编码）
+        if (t.contains("回家")) {
+            launchUri(ctx, "androidauto://navi2SpecialDest?sourceApplication=voiceassistant&dest=home", AMAP_PKG)
+            return "导航回家"
+        }
+        if (containsAny(t, "去公司", "回公司", "到公司")) {
+            launchUri(ctx, "androidauto://navi2SpecialDest?sourceApplication=voiceassistant&dest=crop", AMAP_PKG)
+            return "导航去公司"
+        }
         // 导航
         if (containsAny(t, "导航", "我要去", "带我去") || t.startsWith("去")) {
             val dest = extractDest(t)
@@ -99,14 +108,6 @@ object CommandProcessor {
             }
             startNav(ctx, dest)
             return "导航到$dest"
-        }
-        if (t.contains("回家")) {
-            launchUri(ctx, "androidauto://navi2SpecialDest?sourceApplication=voiceassistant&dest=home", AMAP_PKG)
-            return "导航回家"
-        }
-        if (containsAny(t, "去公司", "回公司")) {
-            launchUri(ctx, "androidauto://navi2SpecialDest?sourceApplication=voiceassistant&dest=crop", AMAP_PKG)
-            return "导航去公司"
         }
         // 应用
         if (containsAny(t, "打开音乐", "打开飞牛", "播放音乐")) {

@@ -46,6 +46,7 @@ gradle assembleDebug
 ## 安装与授权
 
 ```bash
+adb uninstall com.example.voiceassistant   # CI 每次构建 debug 签名不同，升级需先卸载
 adb install -r app-debug.apk
 adb shell pm grant com.example.voiceassistant android.permission.RECORD_AUDIO
 adb shell pm grant com.example.voiceassistant android.permission.CALL_PHONE
