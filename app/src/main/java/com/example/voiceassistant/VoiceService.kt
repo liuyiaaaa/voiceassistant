@@ -97,6 +97,10 @@ class VoiceService : Service() {
 
     override fun onDestroy() {
         stopRequested = true
+        // read() 是阻塞调用，interrupt() 无法唤醒；必须先 stop()/release() 让它返回
+        try { record?.stop() } catch (_: Exception) {}
+        try { record?.release() } catch (_: Exception) {}
+        record = null
         worker?.interrupt()
         worker = null
         running = false
@@ -126,15 +130,18 @@ class VoiceService : Service() {
             status = "正在聆听…"
 
             // 3. 开始录音
+            // 注意：RK809 底层 capture 只支持立体声（16k mono 直接 hw params 失败），
+            // 所以用 16kHz 立体声采集，取左声道送 Vosk（Vosk 要求 16k mono）。
             val sampleRate = 16000
+            val chIn = AudioFormat.CHANNEL_IN_STEREO
             val minBuf = AudioRecord.getMinBufferSize(
-                sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
+                sampleRate, chIn, AudioFormat.ENCODING_PCM_16BIT
             )
-            val bufSize = maxOf(minBuf, 16000 * 2)
+            val bufSize = maxOf(minBuf, 16000 * 4)
             val ar = AudioRecord(
                 MediaRecorder.AudioSource.MIC,
                 sampleRate,
-                AudioFormat.CHANNEL_IN_MONO,
+                chIn,
                 AudioFormat.ENCODING_PCM_16BIT,
                 bufSize
             )
@@ -145,12 +152,29 @@ class VoiceService : Service() {
             }
             record = ar
             ar.startRecording()
+            Log.i(TAG, "record started: sr=$sampleRate ch=stereo minBuf=$minBuf bufSize=$bufSize state=${ar.state}")
 
-            val buf = ShortArray(4000)
+            val rawBuf = ShortArray(8000)      // 立体声交错数据
+            val monoBuf = ShortArray(4000)     // 取左声道
+            var dbgFrames = 0
+            var dbgEnergy = 0.0
             while (!stopRequested) {
-                val n = ar.read(buf, 0, buf.size)
+                val n = ar.read(rawBuf, 0, rawBuf.size)
                 if (n <= 0) continue
-                if (rec.acceptWaveForm(buf, n)) {
+                // 立体声 → 单声道（取左声道）
+                val frames = n / 2
+                for (i in 0 until frames) monoBuf[i] = rawBuf[i * 2]
+                // 每秒打印一次 RMS，便于判断咪头是否有声音进来
+                var e = 0.0
+                for (i in 0 until frames) { val v = monoBuf[i].toDouble(); e += v * v }
+                dbgEnergy += e
+                dbgFrames += frames
+                if (dbgFrames >= sampleRate) {
+                    val rms = kotlin.math.sqrt(dbgEnergy / dbgFrames)
+                    Log.d(TAG, "AUDIO_RMS=${rms.toInt()} frames=$dbgFrames")
+                    dbgFrames = 0; dbgEnergy = 0.0
+                }
+                if (rec.acceptWaveForm(monoBuf, frames)) {
                     val json = rec.result
                     val text = JSONObject(json).optString("text", "").replace(" ", "")
                     if (text.isNotEmpty()) onFinalText(text)
