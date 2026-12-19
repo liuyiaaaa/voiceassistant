@@ -22,6 +22,7 @@ import org.json.JSONObject
 import org.vosk.Model
 import org.vosk.Recognizer
 import java.io.File
+import java.io.RandomAccessFile
 
 /**
  * 前台常驻服务：麦克风采集 → Vosk 离线中文识别 → 指令解析执行
@@ -54,6 +55,7 @@ class VoiceService : Service() {
 
     @Volatile private var stopRequested = false
     private var worker: Thread? = null
+    private var capProcess: Process? = null
     private var record: AudioRecord? = null
     private var recognizer: Recognizer? = null
     private var model: Model? = null
@@ -97,10 +99,13 @@ class VoiceService : Service() {
 
     override fun onDestroy() {
         stopRequested = true
-        // read() 是阻塞调用，interrupt() 无法唤醒；必须先 stop()/release() 让它返回
+        // 唤醒可能阻塞在 read() 的线程，并停止 tinycap
         try { record?.stop() } catch (_: Exception) {}
         try { record?.release() } catch (_: Exception) {}
         record = null
+        try { capProcess?.destroy() } catch (_: Exception) {}
+        capProcess = null
+        Su.run("pkill tinycap")
         worker?.interrupt()
         worker = null
         running = false
@@ -130,55 +135,72 @@ class VoiceService : Service() {
             status = "正在聆听…"
 
             // 3. 开始录音
-            // 注意：RK809 底层 capture 只支持立体声（16k mono 直接 hw params 失败），
-            // 所以用 16kHz 立体声采集，取左声道送 Vosk（Vosk 要求 16k mono）。
+            // 关键：这块 RK3568 车机的 Android audio policy 把 AudioSource.MIC 路由到
+            // AUDIO_DEVICE_NONE，AudioRecord 只能读到静音（RMS≈11）；而底层 tinycap
+            // （ALSA 直通）能正常录到主麦（RMS≈541）。因此改用 root 启动 tinycap 写
+            // WAV 文件，App 读取新增 PCM 数据送 Vosk。只支持 16kHz 立体声，取左声道。
             val sampleRate = 16000
-            val chIn = AudioFormat.CHANNEL_IN_STEREO
-            val minBuf = AudioRecord.getMinBufferSize(
-                sampleRate, chIn, AudioFormat.ENCODING_PCM_16BIT
-            )
-            val bufSize = maxOf(minBuf, 16000 * 4)
-            val ar = AudioRecord(
-                MediaRecorder.AudioSource.MIC,
-                sampleRate,
-                chIn,
-                AudioFormat.ENCODING_PCM_16BIT,
-                bufSize
-            )
-            if (ar.state != AudioRecord.STATE_INITIALIZED) {
-                status = "麦克风初始化失败（检查是否接了麦克风）"
+            val wavFile = File(filesDir, "mic_capture.wav")
+            if (wavFile.exists()) wavFile.delete()
+            val capCmd = "exec tinycap ${wavFile.absolutePath} -D 0 -d 0 -c 2 -r $sampleRate -b 16"
+            capProcess = ProcessBuilder("su", "-c", capCmd)
+                .redirectErrorStream(true).start()
+            Log.i(TAG, "tinycap started: $capCmd")
+
+            // 等 WAV 头（44 字节）写入
+            var waited = 0
+            while (wavFile.length() < 44 && waited < 5000 && !stopRequested) {
+                Thread.sleep(100); waited += 100
+            }
+            if (wavFile.length() < 44) {
+                status = "录音启动失败（tinycap 未生成文件）"
                 running = false
                 return
             }
-            record = ar
-            ar.startRecording()
-            Log.i(TAG, "record started: sr=$sampleRate ch=stereo minBuf=$minBuf bufSize=$bufSize state=${ar.state}")
+            status = "正在聆听…"
 
-            val rawBuf = ShortArray(8000)      // 立体声交错数据
-            val monoBuf = ShortArray(4000)     // 取左声道
+            val raf = RandomAccessFile(wavFile, "r")
+            var readPos = 44L // 跳过 WAV 头
+            val pcmBuf = ByteArray(8192)   // 立体声交错，16bit
+            val monoBuf = ShortArray(4096) // 取左声道
             var dbgFrames = 0
             var dbgEnergy = 0.0
-            while (!stopRequested) {
-                val n = ar.read(rawBuf, 0, rawBuf.size)
-                if (n <= 0) continue
-                // 立体声 → 单声道（取左声道）
-                val frames = n / 2
-                for (i in 0 until frames) monoBuf[i] = rawBuf[i * 2]
-                // 每秒打印一次 RMS，便于判断咪头是否有声音进来
-                var e = 0.0
-                for (i in 0 until frames) { val v = monoBuf[i].toDouble(); e += v * v }
-                dbgEnergy += e
-                dbgFrames += frames
-                if (dbgFrames >= sampleRate) {
-                    val rms = kotlin.math.sqrt(dbgEnergy / dbgFrames)
-                    Log.d(TAG, "AUDIO_RMS=${rms.toInt()} frames=$dbgFrames")
-                    dbgFrames = 0; dbgEnergy = 0.0
+            try {
+                while (!stopRequested) {
+                    val avail = raf.length() - readPos
+                    if (avail < 4) { Thread.sleep(20); continue }
+                    raf.seek(readPos)
+                    var toRead = minOf(pcmBuf.size.toLong(), avail).toInt()
+                    toRead = toRead / 4 * 4 // 按立体声帧(4字节)对齐
+                    if (toRead <= 0) { Thread.sleep(20); continue }
+                    val got = raf.read(pcmBuf, 0, toRead)
+                    if (got <= 0) { Thread.sleep(20); continue }
+                    readPos += got
+                    // 立体声 → 单声道（取左声道），16bit 小端
+                    val frames = got / 4
+                    for (i in 0 until frames) {
+                        val lo = pcmBuf[i * 4].toInt() and 0xff
+                        val hi = pcmBuf[i * 4 + 1].toInt() and 0xff
+                        monoBuf[i] = ((hi shl 8) or lo).toShort()
+                    }
+                    // 每秒打印一次 RMS，便于判断咪头是否有声音进来
+                    var e = 0.0
+                    for (i in 0 until frames) { val v = monoBuf[i].toDouble(); e += v * v }
+                    dbgEnergy += e
+                    dbgFrames += frames
+                    if (dbgFrames >= sampleRate) {
+                        val rms = kotlin.math.sqrt(dbgEnergy / dbgFrames)
+                        Log.d(TAG, "AUDIO_RMS=${rms.toInt()} frames=$dbgFrames")
+                        dbgFrames = 0; dbgEnergy = 0.0
+                    }
+                    if (rec.acceptWaveForm(monoBuf, frames)) {
+                        val json = rec.result
+                        val text = JSONObject(json).optString("text", "").replace(" ", "")
+                        if (text.isNotEmpty()) onFinalText(text)
+                    }
                 }
-                if (rec.acceptWaveForm(monoBuf, frames)) {
-                    val json = rec.result
-                    val text = JSONObject(json).optString("text", "").replace(" ", "")
-                    if (text.isNotEmpty()) onFinalText(text)
-                }
+            } finally {
+                try { raf.close() } catch (_: Exception) {}
             }
         } catch (t: Throwable) {
             Log.e(TAG, "voice loop error", t)
@@ -187,6 +209,10 @@ class VoiceService : Service() {
             try { record?.stop() } catch (_: Exception) {}
             try { record?.release() } catch (_: Exception) {}
             record = null
+            // 停止 tinycap 录音进程
+            try { capProcess?.destroy() } catch (_: Exception) {}
+            capProcess = null
+            Su.run("pkill tinycap")
             try { recognizer?.close() } catch (_: Exception) {}
             recognizer = null
             try { model?.close() } catch (_: Exception) {}
