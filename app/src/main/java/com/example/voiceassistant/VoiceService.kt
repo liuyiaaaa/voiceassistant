@@ -60,6 +60,8 @@ class VoiceService : Service() {
     @Volatile private var awakeUntil = 0L
     // 播放提示音期间抑制识别，避免把“干啥/好耶”自己录进去误触发指令
     @Volatile private var suppressUntil = 0L
+    // partial 实时识别已触发过唤醒，避免 final 结果重复播“干啥”
+    @Volatile private var wakeAlertedForPartial = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -194,6 +196,19 @@ class VoiceService : Service() {
                         Log.d(TAG, "AUDIO_RMS=${rms.toInt()} frames=$dbgFrames")
                         dbgFrames = 0; dbgEnergy = 0.0
                     }
+                    // 实时部分识别：唤醒词一说出口就立即响应，不用等静音切分（大幅降低延迟）
+                    if (Prefs.wake(this) && SystemClock.elapsedRealtime() >= suppressUntil
+                        && SystemClock.elapsedRealtime() >= awakeUntil) {
+                        val partial = try {
+                            JSONObject(rec.partialResult).optString("partial", "").replace(" ", "")
+                        } catch (_: Exception) { "" }
+                        if (isWakeLike(partial)) {
+                            wakeAlertedForPartial = true
+                            awakeUntil = SystemClock.elapsedRealtime() + 8000
+                            sayWake()
+                            Log.i(TAG, "WAKE(partial) '$partial' -> 立即播干啥")
+                        }
+                    }
                     if (rec.acceptWaveForm(monoBuf, frames)) {
                         val json = rec.result
                         val text = JSONObject(json).optString("text", "").replace(" ", "")
@@ -266,25 +281,21 @@ class VoiceService : Service() {
             dispatchWithFeedback(text)
             return
         }
-        // Vosk 中文小模型对“你好贝贝”识别不稳定，实测谐音有“您好卑微/你好北北”等，
-        // 这里把常见谐音都作为唤醒词；匹配时忽略空格。
-        val wakes = listOf(
-            "你好贝贝", "您好卑微", "你好卑微", "您好贝贝", "你好北北",
-            "您好北北", "贝贝贝贝", "卑微卑微", "你好小车", "你好车机"
-        )
         val compact = text.replace(" ", "")
-        // 兜底：短句(≤8字)且以“你好/您好/贝贝/卑微/北北/小车”任一开头也视为唤醒，
-        // 覆盖 Vosk 对小模型唤醒词的各种谐音误识别。
-        val wakeHeads = listOf("你好", "您好", "贝贝", "卑微", "北北", "小车", "嗨")
-        val looseHit = compact.length <= 8 && wakeHeads.any { compact.startsWith(it) }
-        val hit = wakes.firstOrNull { compact.contains(it) }
-        if (hit != null || looseHit) {
-            Log.i(TAG, "WAKE hit='$hit' loose=$looseHit text='$text'")
+        if (isWakeLike(compact)) {
+            Log.i(TAG, "WAKE(final) text='$text' partialAlerted=$wakeAlertedForPartial")
+            val toDispatch = stripWake(compact)
             // 连读：同一句里唤醒词后面还带了指令，直接执行（兼容老习惯）
-            val toDispatch = if (hit != null) compact.substringAfter(hit).trim() else compact
             if (toDispatch.length >= 2 && CommandProcessor.hasCommand(toDispatch)) {
                 awakeUntil = 0
+                wakeAlertedForPartial = false
                 dispatchWithFeedback(toDispatch)
+                return
+            }
+            // partial 已经播过“干啥”了，final 就不再重复播，只重置标志
+            if (wakeAlertedForPartial) {
+                wakeAlertedForPartial = false
+                awakeUntil = SystemClock.elapsedRealtime() + 8000
                 return
             }
             // 纯唤醒：播“干啥”，进入等待指令窗口，本句不执行任何指令
@@ -309,13 +320,39 @@ class VoiceService : Service() {
         }
     }
 
+    /** 是否唤醒词（精确谐音表 + 短句宽松开头），供 partial 实时识别与 final 共用 */
+    private fun isWakeLike(compact: String): Boolean {
+        if (compact.isEmpty()) return false
+        val wakes = listOf(
+            "你好贝贝", "您好卑微", "你好卑微", "您好贝贝", "你好北北",
+            "您好北北", "贝贝贝贝", "卑微卑微", "你好小车", "你好车机", "你好碑林"
+        )
+        val wakeHeads = listOf("你好", "您好", "贝贝", "卑微", "北北", "小车", "嗨")
+        return wakes.any { compact.contains(it) } ||
+               (compact.length <= 8 && wakeHeads.any { compact.startsWith(it) })
+    }
+
+    /** 从句子里去掉唤醒词前缀，剩下指令部分 */
+    private fun stripWake(compact: String): String {
+        val wakes = listOf(
+            "你好贝贝", "您好卑微", "你好卑微", "您好贝贝", "你好北北",
+            "您好北北", "贝贝贝贝", "卑微卑微", "你好小车", "你好车机", "你好碑林"
+        )
+        val hit = wakes.firstOrNull { compact.contains(it) }
+        if (hit != null) return compact.substringAfter(hit).trim()
+        // loose 命中：去掉开头的“你好/您好/贝贝…”两个字
+        val wakeHeads = listOf("你好", "您好", "贝贝", "卑微", "北北", "小车", "嗨")
+        val head = wakeHeads.firstOrNull { compact.startsWith(it) }
+        return if (head != null) compact.substring(head.length).trim() else compact
+    }
+
     private fun sayWake() {
-        suppressUntil = SystemClock.elapsedRealtime() + 1500
+        suppressUntil = SystemClock.elapsedRealtime() + 900
         VoiceFeedback.sayWake(this)
     }
 
     private fun sayOk() {
-        suppressUntil = SystemClock.elapsedRealtime() + 1500
+        suppressUntil = SystemClock.elapsedRealtime() + 900
         VoiceFeedback.sayOk(this)
     }
 }

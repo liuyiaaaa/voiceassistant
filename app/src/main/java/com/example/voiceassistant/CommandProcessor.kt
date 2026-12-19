@@ -33,7 +33,7 @@ object CommandProcessor {
         return containsAny(
             t,
             "倒车", "下一首", "下一曲", "切歌", "换一首", "上一首", "上一曲",
-            "暂停", "停止播放", "播放", "静音", "音量", "大声", "小声", "声音大", "声音小", "大点声", "小点声",
+            "暂停", "停止播放", "播放", "静音", "音量", "大声", "小声", "声音大", "声音小", "大点声", "小点声", "加大", "减小", "增大", "缩小",
             "打电话", "拨打", "打给", "呼叫", "回家", "去公司", "回公司",
             "导航", "我要去", "带我去", "打开音乐", "打开地图", "返回桌面", "回桌面", "主界面", "主页"
         )
@@ -89,13 +89,13 @@ object CommandProcessor {
             am.setStreamVolume(AudioManager.STREAM_MUSIC, am.getStreamMaxVolume(AudioManager.STREAM_MUSIC), AudioManager.FLAG_SHOW_UI)
             return "音量最大"
         }
-        if (containsAny(t, "音量加大", "音量加", "调大音量", "加大音量", "大声点", "声音大", "音量大", "大点声")
+        if (containsAny(t, "音量加大", "音量加", "调大音量", "加大音量", "大声点", "声音大", "音量大", "大点声", "加大", "增大", "加音量")
             || (t.contains("音量") && containsAny(t, "大", "加", "高"))) {
             val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
             am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
             return "音量加大"
         }
-        if (containsAny(t, "音量减小", "音量减", "调小音量", "减小音量", "小声点", "声音小", "音量小", "小点声")
+        if (containsAny(t, "音量减小", "音量减", "调小音量", "减小音量", "小声点", "声音小", "音量小", "小点声", "减小", "缩小", "减音量")
             || (t.contains("音量") && containsAny(t, "小", "减", "低"))) {
             val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
             am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
