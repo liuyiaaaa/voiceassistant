@@ -17,29 +17,39 @@ object Geocoder {
     data class Result(val lat: Double, val lon: Double, val name: String)
 
     fun search(q: String): Result? {
-        var conn: HttpURLConnection? = null
-        try {
-            val url = URL("https://photon.komoot.io/api/?q=" + URLEncoder.encode(q, "UTF-8") + "&limit=1&lang=zh")
-            conn = (url.openConnection() as HttpURLConnection).apply {
-                connectTimeout = 5000
-                readTimeout = 5000
-                setRequestProperty("User-Agent", "VoiceAssistant/1.0 (Android)")
+        // Photon 不支持 lang=zh（会 400），中文直接查即可返回中文名称
+        val urlStr = "https://photon.komoot.io/api/?q=" + URLEncoder.encode(q, "UTF-8") + "&limit=1"
+        repeat(2) { attempt ->
+            var conn: HttpURLConnection? = null
+            try {
+                val url = URL(urlStr)
+                conn = (url.openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 8000
+                    readTimeout = 8000
+                    setRequestProperty("User-Agent", "VoiceAssistant/1.0 (Android)")
+                }
+                val code = conn.responseCode
+                if (code != 200) {
+                    android.util.Log.w("VoiceAssistant", "Geocoder HTTP $code for $q (try ${attempt + 1})")
+                    return@repeat
+                }
+                val body = conn.inputStream.bufferedReader().use { it.readText() }
+                val features = JSONObject(body).optJSONArray("features") ?: return null
+                if (features.length() == 0) return null
+                val f = features.getJSONObject(0)
+                val coords = f.getJSONObject("geometry").getJSONArray("coordinates")
+                val lon = coords.getDouble(0)
+                val lat = coords.getDouble(1)
+                val name = f.optJSONObject("properties")?.optString("name").orEmpty().ifEmpty { q }
+                android.util.Log.i("VoiceAssistant", "Geocoder ok: $q -> $name ($lat,$lon)")
+                return Result(lat, lon, name)
+            } catch (e: Exception) {
+                android.util.Log.w("VoiceAssistant", "Geocoder error (try ${attempt + 1}): $e")
+            } finally {
+                conn?.disconnect()
             }
-            if (conn.responseCode != 200) return null
-            val body = conn.inputStream.bufferedReader().use { it.readText() }
-            val features = JSONObject(body).optJSONArray("features") ?: return null
-            if (features.length() == 0) return null
-            val f = features.getJSONObject(0)
-            val coords = f.getJSONObject("geometry").getJSONArray("coordinates")
-            val lon = coords.getDouble(0)
-            val lat = coords.getDouble(1)
-            val name = f.optJSONObject("properties")?.optString("name").orEmpty().ifEmpty { q }
-            return Result(lat, lon, name)
-        } catch (e: Exception) {
-            return null
-        } finally {
-            conn?.disconnect()
         }
+        return null
     }
 
     /** WGS84 -> GCJ-02（高德坐标） */
