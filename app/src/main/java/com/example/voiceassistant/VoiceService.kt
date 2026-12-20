@@ -46,7 +46,9 @@ class VoiceService : Service() {
         @Volatile var lastResult = ""
         // 供 adb 注入识别文本，端到端自测状态机（不依赖麦克风）
         @Volatile var injectedText: String? = null
+        @Volatile var injectedPartial: String? = null
         fun inject(t: String) { injectedText = t }
+        fun injectPartial(t: String) { injectedPartial = t }
 
         fun start(ctx: Context) {
             val i = Intent(ctx, VoiceService::class.java)
@@ -214,6 +216,12 @@ class VoiceService : Service() {
                         cmdHits = 0
                         Log.i(TAG, "INJECT: $it")
                         onRecognizedText(normalize(it), final = true)
+                    }
+                    // 模拟一次流式 partial 文本，验证唤醒/指令的即时判定分支
+                    injectedPartial?.let {
+                        injectedPartial = null
+                        Log.i(TAG, "INJECT_PARTIAL: $it")
+                        onStreamText(normalize(it))
                     }
 
                     val speaking = VoiceFeedback.isSpeaking()

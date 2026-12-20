@@ -21,6 +21,11 @@ class TestCommandReceiver : android.content.BroadcastReceiver() {
             VoiceService.inject(text.removePrefix("__asr__"))
             return
         }
+        // "__partial__<文本>"：模拟一次流式 partial 结果（连续两次即触发指令）
+        if (text.startsWith("__partial__")) {
+            VoiceService.injectPartial(text.removePrefix("__partial__"))
+            return
+        }
         Thread { CommandProcessor.handle(context.applicationContext, text) }.start()
     }
 }
