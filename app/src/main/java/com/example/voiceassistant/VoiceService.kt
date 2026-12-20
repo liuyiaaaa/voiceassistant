@@ -20,7 +20,7 @@ import com.k2fsa.sherpa.onnx.OnlineModelConfig
 import com.k2fsa.sherpa.onnx.OnlineRecognizer
 import com.k2fsa.sherpa.onnx.OnlineRecognizerConfig
 import com.k2fsa.sherpa.onnx.OnlineStream
-import com.k2fsa.sherpa.onnx.OnlineZipformer2CtcModelConfig
+import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
 import java.io.File
 import java.io.RandomAccessFile
 
@@ -31,6 +31,8 @@ import java.io.RandomAccessFile
  * 1. Vosk small(0.22) → sherpa-onnx streaming zipformer CTC int8 中文模型（流式逐字出结果）。
  * 2. 指令不再等 endpoint 静音切分，partial 文本命中关键词即执行（连续 2 块确认）。
  * 3. 提示音期间不喂音频给解码器 + 120ms 尾音保护，取代固定 900ms 抑制窗口。
+ * v3.1-npu：识别后端换成 RKNN（板载 NPU），模型为 rk3568 预转换
+ * streaming-zipformer-small-bilingual-zh-en transducer，librknnrt.so 随 APK 打包。
  * 仍然保持 48kHz tinycap 采集 + App 内 3:1 降采样，避免 rk809 声卡时钟冲突。
  */
 class VoiceService : Service() {
@@ -148,12 +150,18 @@ class VoiceService : Service() {
             val cfg = OnlineRecognizerConfig(
                 featConfig = FeatureConfig(sampleRate = 16000, featureDim = 80),
                 modelConfig = OnlineModelConfig(
-                    zipformer2Ctc = OnlineZipformer2CtcModelConfig(
-                        model = File(modelDir, "model.int8.onnx").absolutePath
+                    // RKNN 只支持 zipformer transducer / CTC；这里用 rk3568 预转换的
+                    // streaming zipformer small 中英双语 transducer，三个 .rknn 跑在 NPU 上。
+                    transducer = OnlineTransducerModelConfig(
+                        encoder = File(modelDir, "encoder.rknn").absolutePath,
+                        decoder = File(modelDir, "decoder.rknn").absolutePath,
+                        joiner = File(modelDir, "joiner.rknn").absolutePath,
                     ),
                     tokens = File(modelDir, "tokens.txt").absolutePath,
-                    numThreads = 2,
-                    provider = "cpu",
+                    // RKNN 下 numThreads=1 对应 RKNN_NPU_CORE_AUTO
+                    numThreads = 1,
+                    provider = "rknn",
+                    modelType = "zipformer",
                     debug = false,
                 ),
                 // 断句只作兜底；短指令靠 partial 立即命中，不等静音
@@ -170,7 +178,7 @@ class VoiceService : Service() {
             recognizer = rec
             val st = rec.createStream()
             stream = st
-            Log.i(TAG, "ASR_INIT sherpa-onnx zipformer-ctc-int8 in ${SystemClock.elapsedRealtime() - tInit}ms")
+            Log.i(TAG, "ASR_INIT sherpa-onnx rknn zipformer-small-bilingual in ${SystemClock.elapsedRealtime() - tInit}ms")
             status = "正在聆听…"
 
             // 3. 开始录音
@@ -345,7 +353,7 @@ class VoiceService : Service() {
     private fun prepareModel(): File {
         val out = File(filesDir, "asr-model")
         val marker = File(out, ".extracted")
-        if (marker.exists() && File(out, "model.int8.onnx").length() > 100000) return out
+        if (marker.exists() && File(out, "encoder.rknn").length() > 100000) return out
         status = "首次解压语音模型…"
         out.deleteRecursively()
         copyAssets("asr-model", out)
