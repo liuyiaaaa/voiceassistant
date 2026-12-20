@@ -70,8 +70,9 @@ class VoiceService : Service() {
     @Volatile private var awakeUntil = 0L
     // 提示音播完后的短尾音保护（比旧的固定 900ms 抑制精确得多）
     @Volatile private var tailGuardUntil = 0L
-    // 当前识别流是否已经处理过动作，避免 endpoint 重复执行
-    private var streamHandled = false
+    // 当前这句是否已处理唤醒 / 已执行指令，避免 endpoint 重复动作
+    private var wakeConsumed = false
+    private var cmdConsumed = false
     private var lastPartial = ""
     private var cmdHits = 0
     private var decodeCount = 0
@@ -208,7 +209,9 @@ class VoiceService : Service() {
                     // adb 注入文本：走与真实识别完全相同的状态机，便于自测
                     injectedText?.let {
                         injectedText = null
-                        streamHandled = false
+                        wakeConsumed = false
+                        cmdConsumed = false
+                        cmdHits = 0
                         Log.i(TAG, "INJECT: $it")
                         onRecognizedText(normalize(it), final = true)
                     }
@@ -278,14 +281,11 @@ class VoiceService : Service() {
 
                     if (rec.isEndpoint(st)) {
                         val finalText = normalize(rec.getResult(st).text)
-                        if (finalText.isNotEmpty() && !streamHandled) {
+                        if (finalText.isNotEmpty() && !cmdConsumed && !wakeConsumed) {
                             Log.i(TAG, "ENDPOINT: $finalText")
                             onRecognizedText(finalText, final = true)
                         }
-                        rec.reset(st)
-                        lastPartial = ""
-                        streamHandled = false
-                        cmdHits = 0
+                        resetStream()
                     }
 
                     if (decodeCount >= 100) {
@@ -311,6 +311,15 @@ class VoiceService : Service() {
             recognizer = null
             running = false
         }
+    }
+
+    /** 开新的一句话：清空解码器状态与本句标志 */
+    private fun resetStream() {
+        try { stream?.let { recognizer?.reset(it) } } catch (_: Exception) {}
+        lastPartial = ""
+        wakeConsumed = false
+        cmdConsumed = false
+        cmdHits = 0
     }
 
     /** 丢弃一段录音数据，返回新的读位置（提示音期间用） */
@@ -370,11 +379,11 @@ class VoiceService : Service() {
                 // 连读「你好贝贝音量加大」：同一句唤醒+指令，直接执行
                 if (rest.length >= 2 && CommandProcessor.hasCommand(rest)) {
                     awakeUntil = 0
-                    streamHandled = true
+                    cmdConsumed = true
                     dispatchWithFeedback(rest)
                 } else {
                     awakeUntil = now + 8000
-                    streamHandled = true
+                    wakeConsumed = true
                     sayWake()
                     Log.i(TAG, "T_WAKE partial='$text'")
                 }
@@ -387,8 +396,8 @@ class VoiceService : Service() {
         // 唤醒窗口中（或免唤醒模式）：命中指令关键词，连续 2 块确认后立刻执行
         if (CommandProcessor.hasCommand(text)) {
             cmdHits++
-            if (cmdHits >= 2 && !streamHandled) {
-                streamHandled = true
+            if (cmdHits >= 2 && !cmdConsumed) {
+                cmdConsumed = true
                 awakeUntil = 0
                 Log.i(TAG, "T_CMD partial='$text' hits=$cmdHits")
                 dispatchWithFeedback(text)
@@ -406,7 +415,7 @@ class VoiceService : Service() {
         Log.i(TAG, "HEARD${if (final) "(final)" else ""}: $text")
         val wake = Prefs.wake(this)
         if (!wake) {
-            streamHandled = true
+            cmdConsumed = true
             dispatchWithFeedback(text)
             return
         }
@@ -414,19 +423,19 @@ class VoiceService : Service() {
             val toDispatch = stripWake(text)
             if (toDispatch.length >= 2 && CommandProcessor.hasCommand(toDispatch)) {
                 awakeUntil = 0
-                streamHandled = true
+                cmdConsumed = true
                 dispatchWithFeedback(toDispatch)
                 return
             }
             awakeUntil = SystemClock.elapsedRealtime() + 8000
-            streamHandled = true
+            wakeConsumed = true
             sayWake()
             Log.i(TAG, "T_WAKE final='$text'")
             return
         }
         if (SystemClock.elapsedRealtime() < awakeUntil) {
             awakeUntil = 0
-            streamHandled = true
+            cmdConsumed = true
             Log.i(TAG, "T_CMD final='$text'")
             dispatchWithFeedback(text)
         } else {
@@ -470,17 +479,13 @@ class VoiceService : Service() {
     private fun sayWake() {
         tailGuardUntil = SystemClock.elapsedRealtime() + 120
         VoiceFeedback.sayWake(this)
-        // 唤醒词本身的音频不再参与后续指令识别
-        try { stream?.let { recognizer?.reset(it) } } catch (_: Exception) {}
-        lastPartial = ""
-        cmdHits = 0
+        // 唤醒词本身的音频不再参与后续指令识别，新句子可立即流式命中指令
+        resetStream()
     }
 
     private fun sayOk() {
         tailGuardUntil = SystemClock.elapsedRealtime() + 120
         VoiceFeedback.sayOk(this)
-        try { stream?.let { recognizer?.reset(it) } } catch (_: Exception) {}
-        lastPartial = ""
-        cmdHits = 0
+        resetStream()
     }
 }
