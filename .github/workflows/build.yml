@@ -31,8 +31,9 @@ jobs:
           path: |
             app/src/main/jniLibs/arm64-v8a
             app/src/main/assets/asr-model
+            app/src/main/assets/kws-model
             test_wavs
-          key: sherpa-onnx-2.0.4-zipformer-small-ctc-zh-int8-2025-04-01
+          key: sherpa-onnx-2.0.4-asr-ctc-zh-int8-kws-wenetspeech-3.3m-v1
 
       - name: Fetch sherpa-onnx libs and model
         if: steps.cache-sherpa.outputs.cache-hit != 'true'
@@ -47,14 +48,14 @@ jobs:
         run: gradle assembleDebug --no-daemon --stacktrace
 
       - name: Rename APK
-        run: cp app/build/outputs/apk/debug/app-debug.apk VoiceAssistant-v3.0-debug.apk
+        run: cp app/build/outputs/apk/debug/app-debug.apk VoiceAssistant-v3.2-debug.apk
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: VoiceAssistant-v3.0-debug.apk
+          name: VoiceAssistant-v3.2-debug.apk
           path: |
-            VoiceAssistant-v3.0-debug.apk
+            VoiceAssistant-v3.2-debug.apk
             test_wavs
           if-no-files-found: error
           retention-days: 30
