@@ -26,9 +26,28 @@ object CommandProcessor {
     private const val MUSIC_PKG = "com.trim.music"
     private val main = Handler(Looper.getMainLooper())
 
+    /** 实机日志中反复出现的同音误识别，仅收录已确认的映射 */
+    private val HOMOPHONES = listOf(
+        "大开" to "打开",
+        "打开地补" to "打开地图",
+        "一量" to "音量",
+        "一二" to "音量",
+        "代道" to "导航到",
+        "播发" to "播放"
+    )
+
+    /** 归一化：去空格 + 同音纠错，hasCommand 与 handle 共用，避免判定与执行不一致 */
+    private fun normalize(raw: String): String {
+        var t = raw.replace(" ", "").trim()
+        for ((wrong, right) in HOMOPHONES) {
+            if (t.contains(wrong)) t = t.replace(wrong, right)
+        }
+        return t
+    }
+
     /** 判断文本里是否含有可执行的指令关键词（用于唤醒后判断是否有指令） */
     fun hasCommand(raw: String): Boolean {
-        val t = raw.replace(" ", "").trim()
+        val t = normalize(raw)
         if (t.isEmpty()) return false
         return containsAny(
             t,
@@ -41,7 +60,7 @@ object CommandProcessor {
 
     /** 返回识别到的动作描述，未识别返回空串 */
     fun handle(ctx: Context, raw: String): String {
-        val t = raw.replace(" ", "").trim()
+        val t = normalize(raw)
         if (t.isEmpty()) return ""
         val app = ctx.applicationContext
         val result = dispatch(app, t)

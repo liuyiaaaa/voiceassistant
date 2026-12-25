@@ -551,14 +551,21 @@ class VoiceService : Service() {
             return
         }
         // 唤醒窗口中（或免唤醒模式）：命中指令关键词，连续 2 块确认后立刻执行
+        // v3.2.2：hasCommand 只是粗筛，若 dispatch 实际无可执行动作（如截断前缀「播放音」），
+        // 不能消耗唤醒窗口，否则紧随其后的完整指令「播放音乐」会被吞掉
         if (CommandProcessor.hasCommand(text)) {
             cmdHits++
             if (cmdHits >= 2 && !cmdConsumed) {
                 cmdConsumed = true
-                awakeUntil = 0
-                Log.i(TAG, "T_CMD partial='$text' hits=$cmdHits")
-                dispatchWithFeedback(text)
-                cmdHits = 0
+                val executed = dispatchWithFeedback(text, keepWindowOnMiss = true)
+                if (executed) {
+                    awakeUntil = 0
+                    Log.i(TAG, "T_CMD partial='$text' hits=$cmdHits")
+                    cmdHits = 0
+                } else {
+                    cmdHits = 1
+                    Log.d(TAG, "T_CMD partial='$text' not executable, keep wake window")
+                }
             }
         } else {
             cmdHits = 0
@@ -601,11 +608,18 @@ class VoiceService : Service() {
     }
 
     /** 执行指令；执行成功播“好耶”，播放期间不喂音频避免自录误触发 */
-    private fun dispatchWithFeedback(text: String) {
+    private fun dispatchWithFeedback(text: String, keepWindowOnMiss: Boolean = false): Boolean {
         val result = CommandProcessor.handle(this, text)
         if (result.isNotEmpty()) {
             sayOk()
+            return true
         }
+        if (keepWindowOnMiss) {
+            // 截断前缀未命中任何真实动作：恢复唤醒窗口，等待后续完整 partial
+            cmdConsumed = false
+            awakeUntil = SystemClock.elapsedRealtime() + 8000
+        }
+        return false
     }
 
     /** 是否唤醒词（KWS 失效 / endpoint 兜底用；精确谐音表 + 短句宽松开头） */
