@@ -1,6 +1,6 @@
 # 语音助手（VoiceAssistant）
 
-RK3568 Android 12 车机用的离线语音控制 APP（v3.2）。
+RK3568 Android 12 车机用的离线语音控制 APP（v3.2.1）。
 
 - **离线唤醒**：sherpa-onnx KWS 中文模型（`wenetspeech-3.3M` int8，约 4.5MB），唤醒词 **“你好贝贝”**、**“小科小科”**
 - **离线指令识别**：sherpa-onnx 流式中文 ASR（`streaming-zipformer-small-ctc-zh-int8`，约 21MB），partial 命中即执行
@@ -45,7 +45,7 @@ gradle assembleDebug
 ```
 
 推送到 GitHub 后 Actions（`.github/workflows/build.yml`）会自动下载模型并编译，
-在 Actions 运行页面底部下载 `VoiceAssistant-v3.2-debug.apk` artifact。Release 见：
+在 Actions 运行页面底部下载 `VoiceAssistant-v3.2.1-debug.apk` artifact。Release 见：
 https://github.com/liuyiaaaa/voiceassistant/releases
 
 ## 安装与授权

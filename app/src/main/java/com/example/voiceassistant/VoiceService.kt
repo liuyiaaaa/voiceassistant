@@ -452,11 +452,13 @@ class VoiceService : Service() {
         /** 按 12 字节（3 个立体声帧）对齐读取，跨轮转自动切文件 */
         fun read(buf: ByteArray, maxBytes: Int): Int {
             val cur = raf ?: return 0
-            if (pos >= CAP_ROTATE_BYTES || cur.length() - pos < 12) {
+            // 只有文件本身写满上限才轮转；数据暂时没到只是等 tinycap 写入，不能杀进程
+            if (pos >= CAP_ROTATE_BYTES || cur.length() >= CAP_ROTATE_BYTES) {
                 rotate()
                 return 0
             }
             val avail = cur.length() - pos
+            if (avail < 12) return 0
             var toRead = minOf(maxBytes.toLong(), avail, CAP_ROTATE_BYTES - pos).toInt()
             toRead = toRead / 12 * 12
             if (toRead <= 0) return 0
@@ -469,7 +471,7 @@ class VoiceService : Service() {
         /** 提示音期间丢弃音频，同样受轮转上限约束 */
         fun drain() {
             val cur = raf ?: return
-            if (pos >= CAP_ROTATE_BYTES) { rotate(); return }
+            if (pos >= CAP_ROTATE_BYTES || cur.length() >= CAP_ROTATE_BYTES) { rotate(); return }
             val avail = cur.length() - pos
             if (avail < 12) return
             val skip = minOf(avail, 8192L, CAP_ROTATE_BYTES - pos).toInt()
